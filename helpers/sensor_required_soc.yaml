@@ -1,0 +1,188 @@
+# Required SOC for the rest of the day — helpers (new in v4.1, shadow mode)
+# ========================================================================
+# Daytime counterpart of sensor.target_soc_tonight. The night target answers
+# "how much to charge at the cheap rate"; these sensors answer, every minute
+# between 07:00 and 23:00, "how much must stay in the battery right now so
+# the house gets through every scheduled outage until 23:00 (and an
+# unscheduled one on top)".
+#
+# Why it is needed: with ~10 kWh usable (95 % → 20 %) and 12–13 kWh of house
+# load between 07:00 and 23:00, any day with less than ~4–5 kWh of PV ends
+# with an empty battery before the night tariff starts — no target formula
+# can fix a capacity problem. Add snow and scheduled outages and the only
+# lever left is WHEN the battery is used: keep it for the outages and run the
+# house from the grid while the grid is there.
+#
+# ── The calculation: backward pass over half-hour slots ───────────────────
+# Start at 23:00 with   base = max(floor, day emergency reserve,
+#                                  alert reserve if alert mode is on)
+# and walk back slot by slot to "now":
+#   - slot without grid (schedule "0" or "m"):
+#       need += (profile load × load_margin − PV forecast × k) × 0.5 h / 0.92
+#       (if PV exceeds load in that slot, need shrinks instead; not below
+#        base for "hold", not below floor for "charge")
+#       k = forecast_derate (0.8), or 0 while input_boolean.pv_snow_covered is on
+#   - slot with grid:
+#       hold   — unchanged (house on grid, battery idle);
+#       charge — need −= grid charge power × 0.92 × 0.5 h, not below floor,
+#                grid charge power = import budget / meter correction − load.
+# Two results, in %:
+#   R_hold   — below this, stop using the battery while the grid is present;
+#   R_charge — below this, charge from the grid now, or later grid windows
+#              will not be enough to cover the outages.
+# Without a schedule (sensor unavailable) every slot counts as "grid", and
+# both values fall back to base.
+#
+# PV forecast per slot: min(Solcast 30-min detailedForecast,
+# Open-Meteo hourly array 1 + array 2) × k — the same "more conservative
+# source" rule as the night target.
+
+required_soc_calc:
+  # Text sensor "R_hold|R_charge", e.g. "79|20". Empty at night.
+  state: >
+    {% set n = now() %}
+    {% if n.hour < 7 or n.hour >= 23 %}{{ none }}{% else %}
+    {% set bat = states('input_number.battery_capacity_kwh') | float(13.3) %}
+    {% set eta = 0.92 %}
+    {% set k = 0 if is_state('input_boolean.pv_snow_covered', 'on')
+         else (states('input_number.forecast_derate') | float(0.8)) %}
+    {% set lk = states('input_number.load_margin') | float(1.2) %}
+    {% set floor_kwh = states('input_number.minimum_soc_floor') | float(20) / 100 * bat %}
+    {% set alert = is_state('input_boolean.alert_mode', 'on')
+         or (is_state('input_boolean.alert_follow_air_raid', 'on')
+             and is_state('binary_sensor.air_raid_alert', 'on')) %}
+    {% set base_pct = [states('input_number.minimum_soc_floor') | float(20),
+                       states('input_number.day_emergency_reserve') | float(30),
+                       (states('input_number.alert_reserve') | float(70) if alert else 0)] | max %}
+    {% set base_kwh = base_pct / 100 * bat %}
+    {% set gpv = states('sensor.outage_schedule_today') %}
+    {% set has_gpv = gpv | length == 48 %}
+    {% set grid_kw = states('input_number.grid_import_budget') | float(4500)
+         / (states('input_number.utility_meter_correction') | float(1.14)) / 1000 %}
+    {% set prof = {0:707,1:666,2:550,3:451,4:440,5:540,6:620,7:729,8:802,9:851,10:845,11:782,12:720,13:701,14:753,15:748,16:800,17:752,18:725,19:861,20:972,21:882,22:766,23:715}
+         if n.month in [10,11,12,1,2,3,4] else
+         {0:586,1:525,2:408,3:340,4:376,5:517,6:668,7:728,8:776,9:827,10:794,11:791,12:796,13:752,14:802,15:720,16:749,17:688,18:735,19:898,20:1002,21:857,22:678,23:643} %}
+    {% set sc = state_attr('sensor.pv_forecast_today', 'detailedForecast') or [] %}
+    {% set om1 = state_attr('sensor.energy_production_today', 'wh_period') or {} %}
+    {% set om2 = state_attr('sensor.energy_production_today_array2', 'wh_period') or {} %}
+    {% set midnight = today_at('00:00') %}
+    {% set cur = n.hour * 2 + (1 if n.minute >= 30 else 0) %}
+    {% set ns = namespace(h=base_kwh, c=base_kwh) %}
+    {% for j in range(45, cur - 1, -1) %}
+      {% set t = midnight + timedelta(minutes=30 * j) %}
+      {% set load_kw = prof[t.hour] * lk / 1000 %}
+      {% set scm = sc | selectattr('period_start', 'eq', t) | list %}
+      {% set okey = t.replace(minute=0).isoformat() %}
+      {% set cands = ([(scm[0].pv_estimate | float(0))] if scm | count > 0 else [])
+           + ([((om1.get(okey, 0) | float(0)) + (om2.get(okey, 0) | float(0))) / 1000]
+              if (okey in om1 or okey in om2) else []) %}
+      {% set pv_kw = (cands | min if cands | count > 0 else 0) * k %}
+      {% set dt = 0.5 * ((1 - (n.minute % 30) / 30) if j == cur else 1) %}
+      {% set off = has_gpv and gpv[j] != '1' %}
+      {% if off %}
+        {% set net = (load_kw - pv_kw) * dt %}
+        {% if net > 0 %}
+          {% set ns.h = ns.h + net / eta %}
+          {% set ns.c = ns.c + net / eta %}
+        {% else %}
+          {% set ns.h = [base_kwh, ns.h + net * eta] | max %}
+          {% set ns.c = [floor_kwh, ns.c + net * eta] | max %}
+        {% endif %}
+      {% else %}
+        {% set ns.c = [floor_kwh, ns.c - ([grid_kw - load_kw, 0] | max) * eta * dt] | max %}
+      {% endif %}
+    {% endfor %}
+    {{ (ns.h / bat * 100) | round(0) | int }}|{{ (ns.c / bat * 100) | round(0) | int }}
+    {% endif %}
+
+required_soc_hold:
+  unit_of_measurement: "%"
+  state_class: measurement
+  state: >
+    {% set p = states('sensor.required_soc_calc').split('|') %}
+    {{ p[0] | int if p | count == 2 else none }}
+
+required_soc_charge:
+  unit_of_measurement: "%"
+  state_class: measurement
+  state: >
+    {% set p = states('sensor.required_soc_calc').split('|') %}
+    {{ p[1] | int if p | count == 2 else none }}
+
+# Recommendation with hysteresis (reads its own previous state via `this`):
+#   night    — 23:00–07:00 (night automations A–D own the inverter)
+#   no_grid  — grid absent (nothing to choose)
+#   charge   — SOC < R_charge, and keeps charging until SOC ≥ R_hold
+#   battery  — SOC > R_hold + 3, and stays until SOC ≤ R_hold
+#   hold     — everything in between
+day_mode_recommendation:
+  state: >
+    {% set n = now() %}
+    {% set prev = this.state %}
+    {% set soc = states('sensor.battery_soc_effective') | float(-1) %}
+    {% set h = states('sensor.required_soc_hold') | float(-1) %}
+    {% set c = states('sensor.required_soc_charge') | float(-1) %}
+    {% set grid = states('sensor.inverter_grid_voltage') | float(0) > 200 %}
+    {% if n.hour < 7 or n.hour >= 23 %}night
+    {% elif soc < 5 or h < 0 or c < 0 %}{{ prev if prev not in ['unknown', 'unavailable', none] else 'battery' }}
+    {% elif not grid %}no_grid
+    {% elif soc < c - 2 %}charge
+    {% elif prev == 'charge' and soc < h %}charge
+    {% elif soc > h + 3 %}battery
+    {% elif prev == 'battery' and soc > h %}battery
+    {% else %}hold{% endif %}
+
+# Helpers to create (Settings → Helpers):
+#   input_number.load_margin            1.0–1.6, step 0.05, default 1.2
+#   input_number.day_emergency_reserve  20–95 %, default 30
+#   input_number.alert_reserve          30–95 %, default 70
+#   input_boolean.alert_mode            manual "alert" switch
+#   input_boolean.alert_follow_air_raid on = air-raid alert also counts
+# binary_sensor.air_raid_alert — e.g. the Ukraine Alarm integration's
+# "air" sensor for your district.
+#
+# Worked example (28.11, 10:45, snow, SOC 85 %): outages 12:00–15:30 and
+# 17:30–20:30. Base 30 % = 3.99 kWh. Evening outage ≈ 2.93 kWh of load
+# → +3.19 kWh; the 15:30–17:30 grid window does not count for "hold";
+# midday outage ≈ 3.05 kWh → +3.32 kWh. R_hold = 10.5 kWh = 79 %.
+# For "charge" the 2-hour grid window between the outages refills ~5.6 kWh,
+# so R_charge falls to the floor (20 %). Result: use the battery down to
+# 79 % before noon, then hold; no daytime charging needed.
+
+# ── v4.2 — conditional reserve and night part ──────────────────────────────
+# Changes in sensor.required_soc_calc:
+#   * base = max(floor, day_emergency_reserve only if outages are ahead today
+#     by the schedule or snow is on, alert_reserve in alert mode). Without
+#     outages and snow the base is the floor (20 %) — the pre-v4.1 rule.
+#     input_select.protection_layer: Auto / Always / Off.
+#   * end of day (23:00) = max(base, need23) while
+#     binary_sensor.night_part_active is on. need23 is a backward pass over
+#     the 16 night half-hour slots from required_soc_morning at 07:00:
+#     slots without grid add load / 0.92, slots with grid subtract
+#     (grid budget − load) × 0.92 × 0.5 h. See helpers/protection_layer_night.yaml.
+# Change in sensor.recommended_day_mode: enter "charge" only at SOC < R_charge − 2
+# (removes one-minute charges at 22–23 h found in the sandbox).
+#   * v4.2.1: end of day (23:00) = max(base, first number of
+#     sensor.night_outage_need + 2 %) always — not only with the night part.
+#   * v4.2.2: evening reserve input_number.evening_reserve (default 50 %):
+#     end of day ≥ it, and from 18:00 R_charge ≥ it (charge at once when
+#     below, no "as late as possible"). Sandbox 25.10–28.11, sudden blackout
+#     lasting until 07:00 (real load, battery down to 0 %): survived on 13 of
+#     34 evenings with the 30 % reserve; with 50 % — 31–33 of 34 for a start
+#     at 21:00 or later, about half for 18–20 h (that needs 60 %+). Cost:
+#     ≈ 1.6 kWh/day shifted from the night to the day tariff.
+#     Template change:
+#       {% set er_kwh = states('input_number.evening_reserve') | float(20) / 100 * bat %}
+#       {% set end_kwh = [base_kwh, need23, er_kwh] | max %}
+#       ... after the loop:
+#       {% if n.hour >= 18 %}{% set ns.c = [ns.c, er_kwh] | max %}{% endif %}
+#   * v4.3: unified rule. hold = max(schedule pass, blackout reserve) and
+#     charge = max(schedule pass, blackout reserve), with
+#     sensor.blackout_reserve (helpers/blackout_reserve.yaml, cap 55 %).
+#     The evening reserve of v4.2.2 is removed — the blackout reserve covers it
+#     and grows smoothly instead of jumping at 18:00. Template change:
+#       {% set end_kwh = [base_kwh, need23] | max %}        (no er_kwh)
+#       ... after the loop:
+#       {% set b_kwh = states('sensor.blackout_reserve') | float(0) / 100 * bat %}
+#       {% set ns.h = [ns.h, b_kwh] | max %}
+#       {% set ns.c = [ns.c, b_kwh] | max %}

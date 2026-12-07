@@ -1,0 +1,94 @@
+# Automation H — day regulator (new in v4.2, replaces the shadow H0)
+# ===================================================================
+# Drives the inverter in daytime (07:00–22:58) from
+# sensor.recommended_day_mode (helpers/sensor_required_soc.yaml):
+#
+#   battery → AUTONOMOUS  + SOLAR_ONLY         house on battery (as before v4.1)
+#   hold    → GRID_CHARGE + SOLAR_ONLY_STRICT  house on grid, battery kept
+#                                               (charge from PV only — "PV Only"
+#                                               on this inverter; "PV Priority"
+#                                               still charges from the grid at
+#                                               low PV, verified on real data)
+#   charge  → GRID_CHARGE + SOLAR_AND_GRID     house on grid + grid charging;
+#                                               current is held by automation G
+#
+# It switches only when the inverter differs from a recommendation that has
+# held for 5 minutes, and re-checks every 5 minutes (after a grid outage, a
+# manual change or a restart). It stays out of the way while G holds an
+# import overload, while there is no grid, and at night (A/B/C/D own the
+# night; A sets the mode explicitly at 23:05, D at 06:58).
+#
+# Rollback: disable H, enable H0.
+#
+# Entity ID mapping (replace with your own):
+#   sensor.recommended_day_mode, sensor.required_soc_hold / _charge,
+#   sensor.inverter_grid_voltage, sensor.battery_soc_effective,
+#   select.inverter_output_priority, select.inverter_charge_priority,
+#   input_boolean.grid_import_overload, script.inverter_set_mode_with_retry,
+#   notify.YOUR_TELEGRAM_BOT
+
+alias: "EMS: Day regulator (H)"
+description: >
+  v4.2 — sets the inverter mode in daytime from sensor.recommended_day_mode
+  (battery / hold / charge). Not at night, not without grid, not during a G
+  overload.
+mode: queued
+max: 3
+max_exceeded: silent
+
+triggers:
+  - trigger: state
+    entity_id: sensor.recommended_day_mode
+    to: [battery, hold, charge]
+    for: { minutes: 5 }
+    id: change
+  - trigger: time_pattern
+    minutes: "/5"
+    id: reconcile
+
+# HA renders top-level variables in key order — keep the a_/b_/c_ prefixes.
+variables:
+  a_rec: "{{ states('sensor.recommended_day_mode') }}"
+  b_out: "{{ {'battery': 'AUTONOMOUS', 'hold': 'GRID_CHARGE', 'charge': 'GRID_CHARGE'}.get(a_rec, '') }}"
+  c_chg: "{{ {'battery': 'SOLAR_ONLY', 'hold': 'SOLAR_ONLY_STRICT', 'charge': 'SOLAR_AND_GRID'}.get(a_rec, '') }}"
+
+conditions:
+  - condition: time
+    after: "07:00:00"
+    before: "22:58:00"
+  - alias: "A real recommendation that has held for 5 min"
+    # A state condition cannot combine `for` with a list of states (HA 2026.10+).
+    condition: template
+    value_template: >
+      {{ b_out != '' and now() - states.sensor.recommended_day_mode.last_changed >= timedelta(minutes=5) }}
+  - alias: "Grid present"
+    condition: numeric_state
+    entity_id: sensor.inverter_grid_voltage
+    above: 200
+  - alias: "G is not holding an overload"
+    condition: state
+    entity_id: input_boolean.grid_import_overload
+    state: "off"
+  - alias: "Inverter differs"
+    condition: template
+    value_template: >
+      {{ states('select.inverter_output_priority') != b_out
+         or states('select.inverter_charge_priority') != c_chg }}
+
+actions:
+  - variables:
+      was: "{{ states('select.inverter_output_priority') }} + {{ states('select.inverter_charge_priority') }}"
+  - action: script.inverter_set_mode_with_retry
+    data:
+      output_priority: "{{ b_out }}"
+      charge_priority: "{{ c_chg }}"
+      caller_tag: H
+      fail_context: "Day regulator could not switch to {{ a_rec }}."
+  - action: notify.send_message
+    target: { entity_id: notify.YOUR_TELEGRAM_BOT }
+    data:
+      message: >
+        🎛 Day regulator (H): {{ a_rec }} (was {{ was }}).
+        SOC {{ states('sensor.battery_soc_effective') }} %, needed: hold
+        {{ states('sensor.required_soc_hold') }} %, charge
+        {{ states('sensor.required_soc_charge') }} %{{ ' (re-check)' if trigger.id == 'reconcile' else '' }}

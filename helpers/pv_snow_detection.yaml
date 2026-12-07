@@ -1,0 +1,116 @@
+# Snow on the panels — detection helpers (new in v4.1)
+# =====================================================
+# Forecast services see a clear sky; they do not see 10 cm of snow on the
+# glass. A snow-covered array produces almost nothing while the forecast
+# promises a normal winter day, and every sensor that trusts the forecast
+# undercharges the battery. The fix is a flag: while it is on, every
+# calculation treats PV as zero.
+#
+# The flag is set and cleared by automation S
+# (automations/automation_s_snow_detection.yaml) and can be toggled by hand.
+#
+# Three helpers:
+#
+# 1. input_boolean.pv_snow_covered — the flag itself.
+#    Settings → Helpers → Create Helper → Toggle.
+#
+# 2. sensor.pv_power_avg_30min — Statistics helper.
+#    Settings → Helpers → Create Helper → Statistics
+#      source entity:          sensor.inverter_pv_power
+#      characteristic:         average (linear)
+#      max age:                30 minutes
+#      keep last sample:       on
+#    A 30-minute average keeps a passing cloud from looking like snow.
+#
+# 3. sensor.pv_actual_vs_forecast — Template sensor, %.
+#    Actual 30-minute average as a share of the forecast for "now".
+#    Empty (none) while the forecast is below 300 W — mornings, evenings and
+#    heavy overcast say nothing about snow.
+
+pv_actual_vs_forecast:
+  unit_of_measurement: "%"
+  state_class: measurement
+  state: >
+    {% set f = states('sensor.pv_forecast_power_now') | float(0) %}
+    {% set a = states('sensor.pv_power_avg_30min') | float(-1) %}
+    {% if f >= 300 and a >= 0 %}
+      {{ (a / f * 100) | round(0) }}
+    {% else %}
+      {{ none }}
+    {% endif %}
+
+# Entity ID mapping (replace with your own):
+#   sensor.inverter_pv_power       → total PV input power, W
+#   sensor.pv_forecast_power_now   → Solcast "Power Now" sensor, W
+#
+# Why not rely on the forecast provider: on the first snow day (late
+# November) the hobbyist Solcast feed used here still forecast ~1 kW at noon
+# while the array produced 2 W. Detecting snow from your own generation also
+# catches frost, ice and "it snowed only on one array".
+#
+# Prior art: a Home Assistant user (libe.net, "PV snow") detects snow from
+# the MPPT voltage of a high-voltage string. That works for long strings;
+# comparing power to the forecast works for any array size.
+
+# ── v4.2 — detection by illuminance ────────────────────────────────────────
+# A forecast-relative test needs a good forecast; on the days that matter
+# the forecast is often poor too. The outdoor lux sensor sees the actual
+# light, so PV per lux tells snow from clouds directly.
+#
+# Data (November, this array): without snow PV/lux at 200–3000 lx is
+# ≥ 0.3 W/lx (5th percentile); under snow ≤ 0.03 W/lx. Threshold 0.1 W/lx
+# between 10:00 and 14:00: 0 false alarms out of 826 clear points,
+# 13 of 13 snow points caught. Above ~3000 lx a cheap Zigbee lux sensor
+# saturates (10 000 lx cap), below 200 lx the ratio is noise.
+#
+# 4. sensor.outdoor_lux_avg_30min — Statistics helper, average (linear),
+#    30 minutes, source: your outdoor illuminance sensor.
+#
+# 5. sensor.pv_per_lux — Template sensor, W/lx. Empty outside 200–3000 lx.
+pv_per_lux:
+  unit_of_measurement: "W/lx"
+  state_class: measurement
+  state: >
+    {% set lx = states('sensor.outdoor_lux_avg_30min') | float(0) %}
+    {% set pv = states('sensor.pv_power_avg_30min') | float(-1) %}
+    {% if 200 <= lx <= 3000 and pv >= 0 %}
+      {{ (pv / lx) | round(3) }}
+    {% else %}
+      {{ none }}
+    {% endif %}
+
+# ── v4.3 — detection by panel string voltage (primary) ─────────────────────
+# A snow-covered string barely builds voltage; a clear one sits near its
+# MPP/open-circuit voltage even in overcast — and its voltage RISES when the
+# inverter curtails PV on a full battery, so there is no false "snow" then
+# (PV per lux does drop on a full battery: 0.39–0.43 W/lx on 01.11).
+#
+# Data, 11:00–14:00 means, 25.10–28.11 (two strings):
+#   no snow: string 1 304–431 V, string 2 231–371 V (incl. overcast days)
+#   snow:    57–78 V (27.11, 28.11)
+#   10-min points: one string alone sometimes drops to ~75 V for 10–30 min on
+#   sunny days (shade), and both read ~62–71 V on very dark mornings (~210 lx)
+#   → require BOTH strings, light ≥ 300 lx and 30 minutes.
+# Sandbox: voltage rule 0 false days (first hit 27.11 10:20), PV/lux with the
+# 09:30–14:30 window 0 false (09:50), PV/lux without the window 4 false,
+# actual-vs-forecast 7 false (cloudy days). Melting and partial snow were not
+# in the data yet.
+#
+# 6. binary_sensor.pv_strings_snow_covered — Template binary sensor,
+#    delay_on 30 min, availability = both voltages numeric.
+pv_strings_snow_covered:
+  delay_on: { minutes: 30 }
+  state: >
+    {% set a = states('sensor.inverter_pv1_voltage') | float(-1) %}
+    {% set b = states('sensor.inverter_pv2_voltage') | float(-1) %}
+    {% set lx = states('sensor.outdoor_lux_avg_30min') | float(0) %}
+    {{ a >= 0 and b >= 0 and 10 <= now().hour < 14 and lx >= 300 and [a, b] | max < 150 }}
+
+# 7. binary_sensor.pv_strings_clear — both strings > 250 V for 30 min.
+pv_strings_clear:
+  delay_on: { minutes: 30 }
+  state: >
+    {% set a = states('sensor.inverter_pv1_voltage') | float(-1) %}
+    {% set b = states('sensor.inverter_pv2_voltage') | float(-1) %}
+    {{ [a, b] | min > 250 }}
+# Thresholds are for this array (string Vmp ≈ 330–390 V); scale to yours.

@@ -5,6 +5,29 @@ a home battery from the grid — and automatically manages the inverter's own
 charge-mode selects throughout the night based on an hourly solar generation
 forecast.
 
+> **v4.3 — one reserve rule, snow by string voltage.** The battery keeps
+> max(what the scheduled outages need, what a sudden blackout starting now
+> needs: 4 h in daytime, until 07:00 in the evening), capped at 55 %. Snow is
+> detected from both strings' voltage. Details:
+> [`helpers/blackout_reserve.yaml`](helpers/blackout_reserve.yaml).
+
+> **v4.2 — protection only when needed.** The 30 % daytime reserve now applies
+> only when outages are scheduled ahead today or snow is on — otherwise the
+> house runs on the sun until the night tariff, as before. A night part raises
+> the night target when tomorrow has outages and the forecast is bad, so they
+> are covered from the cheap tariff. Snow is also detected from PV per lux.
+> Details: [`helpers/protection_layer_night.yaml`](helpers/protection_layer_night.yaml).
+
+> **v4.1 — snow and scheduled outages.** Snow that cannot be cleared off the
+> panels is detected from actual vs forecast generation and zeroes the
+> forecast; the distribution operator's hourly outage schedule is scraped
+> every 5 minutes (each new version to Telegram, history kept); the night
+> target gets a ×1.2 load margin. A day regulator — use the battery only down
+> to what the rest of the day's outages need, otherwise run the house from the
+> grid, charge in daytime only when grid windows are too short — runs in
+> **shadow mode** (reports only). Details:
+> [`docs/winter-snow-outages.md`](docs/winter-snow-outages.md).
+
 > **v4.0 — winter mode.** The target is now "enough to reach the next 23:00"
 > (the start of the next cheap night window) instead of "enough to reach the
 > first two hours of stable generation". In summer the two give the same
@@ -150,6 +173,10 @@ tag if it still fails. Grid presence everywhere means
 | **D** | Morning safety reset | Time 06:58 | Unconditional autonomous mode via the retry script — the layer that must work even if everything else is broken. |
 | **E** | Grid loss / recovery | Grid voltage < 50 V (30 s), > 200 V (2 min), every 15 min | Grid lost while grid-charging → autonomous (keeps HA in sync with the hardware). Grid back at night with deficit > 0.5 → grid-charge (the 15-min tick is the safety net for a missed edge). Target already met → autonomous. Daytime → autonomous. Battery < 49 V → grid-charge. |
 | **F** | Recovery after HA restart | HA `start` + 120 s | Night, deficit > 0.5 kWh, inverter autonomous, grid present → grid-charge. Local notification only. |
+| **S** | Snow on panels (v4.1) | PV < 15 % of forecast for 1 h (09:30–14:30, < +3 °C) / > 40 % for 30 min; PV per lux < 0.1 / > 0.3 W/lx for 30 min (v4.2) | Sets / clears `input_boolean.pv_snow_covered`; while on, forecasts count as zero. See [`docs/winter-snow-outages.md`](docs/winter-snow-outages.md). |
+| **P** | Outage schedule (v4.1) | Every 5 min / schedule string changes | Refreshes the scrape of the operator's schedule page; sends each new version of today's / tomorrow's schedule to Telegram once. |
+| **H** | Day regulator (v4.2) | Recommendation holds 5 min / re-check every 5 min, 07:00–22:58 | Sets the inverter to battery (AUTONOMOUS + SOLAR_ONLY), hold (GRID_CHARGE + SOLAR_ONLY_STRICT) or charge (GRID_CHARGE + SOLAR_AND_GRID). Skips without grid and during a G overload. See [`automations/automation_h_day_regulator.yaml`](automations/automation_h_day_regulator.yaml). |
+| **H0** | Day regulator, shadow (v4.1) | Recommendation changes and holds 5 min | Reports battery / hold / charge with the required SOC numbers. Does not touch the inverter. Disabled since v4.2 (replaced by H). |
 | **G** | Grid import limiter (v4.0) | Target charge current changes / mode changes / metered import > 4.8 kW for 20 s | While grid-charging: sets the inverter's grid-charge current to what fits under the import budget (down at once, up after 2 min stable). Less than 10 A fits or import too high → house on battery, resumes when load drops. See [`docs/grid-import-limiter.md`](docs/grid-import-limiter.md). |
 
 ---
@@ -308,6 +335,11 @@ Documented here because the repo mirrors what actually runs:
   cut-over (52 V) acts first in practice.
 - **B has a dead trigger** (`deficit_below_0_5`) with no matching branch.
 - **A's grid check at 23:05 is an instantaneous reading**, no debounce.
+- **E is switched off in production** (since late November): its daytime
+  branch returns the inverter to autonomous mode and so blocks daytime grid
+  charging, which snow + scheduled outages now require. Until the day
+  regulator (stage 3) takes over, re-charging after the grid returns at night
+  relies on C.
 
 ---
 
@@ -340,6 +372,21 @@ Before importing automations, create these in
 | `input_number.utility_meter_correction` | Number (1.00–1.30) | Utility meter ÷ inverter grid power — default 1.14; calibrate your own (see `docs/grid-import-limiter.md`) |
 | `input_number.grid_charge_current_max` | Number (A) | Upper limit for the grid-charge current — default 60 |
 | `input_boolean.grid_import_overload` | Toggle | Set by automation G while the house is held on battery |
+| `input_boolean.pv_snow_covered` | Toggle | Snow flag (v4.1), set by automation S or by hand |
+| `input_number.load_margin` | Number (1.0–1.6) | Multiplier on the load profile — default 1.2 (v4.1) |
+| `input_number.day_emergency_reserve` | Number (%) | SOC kept for unscheduled outages in daytime — default 30 (v4.1) |
+| `input_number.alert_reserve` | Number (%) | Reserve while alert mode is on — default 70 (v4.1) |
+| `input_boolean.alert_mode`, `input_boolean.alert_follow_air_raid` | Toggles | Alert mode by hand / follow the air-raid sensor (v4.1) |
+| `input_text.outage_schedule_last_sent_today/tomorrow`, `input_text.day_mode_last_sent` | Text | Notification de-duplication for P and H0 (v4.1) |
+| `input_select.protection_layer` | Dropdown | Auto / Always / Off — reserve and night part (v4.2) |
+| `sensor.required_soc_morning`, `binary_sensor.night_part_active` | Template | SOC needed at 07:00 for tomorrow's outages; night part on/off (v4.2) |
+| `sensor.outdoor_lux_avg_30min`, `sensor.pv_per_lux` | Statistics, template | Snow by illuminance (v4.2) |
+| `input_number.blackout_reserve_cap`, `sensor.blackout_reserve` | Number, template | Blackout reserve cap (default 55 %) and the reserve itself (v4.3) |
+| `binary_sensor.pv_strings_snow_covered`, `binary_sensor.pv_strings_clear` | Template | Snow by string voltage (v4.3) |
+
+v4.1 also needs a Scrape integration entry and a Statistics helper — see
+[`helpers/outage_schedule.yaml`](helpers/outage_schedule.yaml) and
+[`helpers/pv_snow_detection.yaml`](helpers/pv_snow_detection.yaml).
 
 Template sensors (each file in `helpers/` says how to create it):
 `sensor.target_soc_tonight`, `sensor.energy_deficit`,
@@ -355,7 +402,7 @@ All entity IDs in this repo use generic names. Map them to your actual entities:
 | Placeholder | What it should be |
 |-------------|------------------|
 | `select.inverter_output_priority` | Your inverter's output-source-priority select. Options used in this repo: `AUTONOMOUS` (your inverter's "prioritize battery/solar over grid" mode, e.g. "PV-Battery-Utility"/"SBU") and `GRID_CHARGE` (your inverter's "prioritize grid for charging" mode, e.g. "PV-Utility-Battery"/"SUB") — substitute your integration's actual option strings |
-| `select.inverter_charge_priority` | Your inverter's charge-source-priority select. Options used in this repo: `SOLAR_ONLY` (e.g. "PV Priority") and `SOLAR_AND_GRID` (e.g. "PV and Utility") — substitute your integration's actual option strings |
+| `select.inverter_charge_priority` | Your inverter's charge-source-priority select. Options used in this repo: `SOLAR_ONLY` (e.g. "PV Priority"), `SOLAR_AND_GRID` (e.g. "PV and Utility") and, for the v4.1 day regulator's "hold", `SOLAR_ONLY_STRICT` (e.g. "PV Only" — with grid-priority output it does not charge from the grid) — substitute your integration's actual option strings |
 | `sensor.inverter_grid_voltage` | Grid voltage as seen by the inverter's input (after any protection relay) — the grid-presence signal |
 | `sensor.battery_voltage` | Battery voltage (automation E's emergency branch, automation G's W-per-amp) |
 | `sensor.inverter_grid_power` | Inverter's grid input power, W (automation G) |
@@ -367,6 +414,10 @@ All entity IDs in this repo use generic names. Map them to your actual entities:
 | `sensor.energy_production_today/tomorrow_array2` | Open-Meteo Solar Forecast entities — PV array 2 (omit if you only have one array; see `docs/model.md`) |
 | `sensor.avg_load_7d` | A 7-day rolling average daily load — used only by automation F as a "statistics helper has data" check |
 | `notify.YOUR_TELEGRAM_BOT` | Your Telegram notify entity |
+| `sensor.inverter_pv_power` | Total PV input power, W (v4.1 snow detection) |
+| `sensor.pv_forecast_power_now` | Solcast "power now", W (v4.1) |
+| `sensor.outdoor_temperature` | Outdoor temperature (v4.1 snow detection) |
+| `binary_sensor.air_raid_alert` | Air-raid alert for your district, e.g. the Ukraine Alarm integration (v4.1, optional) |
 
 ### Load profile
 
@@ -379,6 +430,21 @@ values before deploying, in both sensor templates.
 
 ## Changelog
 
+- **v4.3 (2026-11)** — unified rule: blackout reserve (4 h day / until 07:00
+  evening, cap 55 %) replaces the 50 % evening reserve; snow by string voltage
+  (forecast-ratio rule removed); tomorrow's schedule from the operator's
+  separate "next day" page; E stands aside in daytime while H is on.
+- **v4.2 (2026-11)** — protection layer only when needed: daytime reserve
+  only with outages ahead or snow (V2), night part (target ≥ SOC needed at
+  07:00 for tomorrow's outages when the forecast is bad), snow by PV per lux,
+  2 % entry zone for daytime charging. Day regulator H drives the inverter
+  (replaces shadow H0); E stands aside in daytime while H is on.
+- **v4.1 (2026-11)** — snow and scheduled outages: snow flag from actual vs
+  forecast PV (automation S), outage-schedule scrape with Telegram on every
+  new version (automation P), night target with snow and ×1.2 load margin,
+  day regulator (required SOC for hold / charge, backward pass over
+  half-hour slots) in shadow mode (automation H0). E switched off in
+  production pending the day regulator.
 - **v4.0 (2026-11)** — winter mode. Target horizon "until next 23:00" (peak of
   running balance) replaces "until two covered hours / 11:00"; forecast
   derate 0.8; Open-Meteo hour key built from a real datetime (fixes the

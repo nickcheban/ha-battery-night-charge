@@ -1,0 +1,106 @@
+# Automation P: Outage schedule — poll and notify
+# ================================================
+# New in v4.1. See helpers/outage_schedule.yaml.
+#
+# - Every 5 minutes refreshes the Scrape entry (one update_entity on any of
+#   its sensors refreshes the whole entry).
+# - When the 48-slot string for today or tomorrow changes, sends the
+#   intervals to Telegram ("✅ on 00:00–12:00 / ⛔ off 12:00–15:00 / ❔ maybe
+#   15:00–15:30 …").
+# - Duplicates are filtered through input_text.outage_schedule_last_sent_*
+#   ("date:string"): a scrape that drops to unavailable and comes back with
+#   the same schedule sends nothing, and at midnight, when tomorrow's string
+#   becomes today's, it is recorded silently instead of being sent again.
+#
+# The variables block is ordered a_…f_ on purpose: HA renders a variables
+# block one key at a time, and the UI editor stores keys alphabetically.
+#
+# Entity ID mapping (replace with your own):
+#   sensor.outage_schedule_table_1, sensor.outage_schedule_today,
+#   sensor.outage_schedule_tomorrow, sensor.outage_schedule_updated_at,
+#   input_text.outage_schedule_last_sent_today/tomorrow,
+#   notify.YOUR_TELEGRAM_BOT
+
+alias: "EMS: Outage schedule — poll and notify (P)"
+description: >
+  v4.1 — refreshes the outage-schedule scrape every 5 min; sends each new
+  version of today's / tomorrow's schedule to Telegram once.
+mode: queued
+max: 5
+
+triggers:
+  - trigger: time_pattern
+    minutes: "/5"
+    id: poll
+  - trigger: state
+    entity_id:
+      - sensor.outage_schedule_today
+      - sensor.outage_schedule_tomorrow
+    not_to: ["unavailable", "unknown"]
+    id: changed
+
+variables:
+  a_is_today: "{{ trigger.id == 'changed' and trigger.entity_id == 'sensor.outage_schedule_today' }}"
+  b_day: >
+    {{ now().date() if (trigger.id == 'changed' and trigger.entity_id == 'sensor.outage_schedule_today')
+       else (now() + timedelta(days=1)).date() }}
+  c_store_entity: >
+    {{ 'input_text.outage_schedule_last_sent_today'
+       if (trigger.id == 'changed' and trigger.entity_id == 'sensor.outage_schedule_today')
+       else 'input_text.outage_schedule_last_sent_tomorrow' }}
+  d_key: "{{ (b_day | string) ~ ':' ~ (trigger.to_state.state if trigger.id == 'changed' else '') }}"
+  e_stored: "{{ states(c_store_entity) }}"
+  f_stored_tomorrow: "{{ states('input_text.outage_schedule_last_sent_tomorrow') }}"
+
+actions:
+  - choose:
+      - alias: "Poll the operator's page"
+        conditions:
+          - condition: trigger
+            id: poll
+        sequence:
+          - action: homeassistant.update_entity
+            target: { entity_id: [sensor.outage_schedule_table_1, sensor.outage_schedule_table_next] }
+            continue_on_error: true
+
+      - alias: "New version of the schedule"
+        conditions:
+          - condition: trigger
+            id: changed
+          - condition: template
+            value_template: >
+              {{ trigger.to_state.state | length == 48 and d_key != e_stored
+                 and not (a_is_today and d_key == f_stored_tomorrow) }}
+        sequence:
+          - action: input_text.set_value
+            target: { entity_id: "{{ c_store_entity }}" }
+            data: { value: "{{ d_key }}" }
+          - action: notify.send_message
+            target: { entity_id: notify.YOUR_TELEGRAM_BOT }
+            data:
+              message: >-
+                📅 Schedule for {{ 'today' if a_is_today else 'tomorrow' }} {{ b_day }}
+                (as of {{ states('sensor.outage_schedule_updated_at') }}){{ ' — changed' if e_stored.startswith(b_day | string) else '' }}:
+                {% set s = trigger.to_state.state %}
+                {%- set ns = namespace(out=[], c=s[0], st=0) %}
+                {%- for i in range(1, 49) %}
+                  {%- set ch = s[i] if i < 48 else 'x' %}
+                  {%- if ch != ns.c %}
+                    {%- set lbl = {'1': '✅ on', '0': '⛔ off', 'm': '❔ maybe'}[ns.c] %}
+                    {%- set ns.out = ns.out + [lbl ~ ' ' ~ '%02d:%02d' | format(ns.st // 2, (ns.st % 2) * 30)
+                        ~ '–' ~ '%02d:%02d' | format(i // 2, (i % 2) * 30)] %}
+                    {%- set ns.c = ch %}{% set ns.st = i %}
+                  {%- endif %}
+                {%- endfor %}
+                {{ ns.out | join('\n') }}
+
+      - alias: "Midnight: tomorrow became today — just record it"
+        conditions:
+          - condition: trigger
+            id: changed
+          - condition: template
+            value_template: "{{ a_is_today and d_key == f_stored_tomorrow and d_key != e_stored }}"
+        sequence:
+          - action: input_text.set_value
+            target: { entity_id: input_text.outage_schedule_last_sent_today }
+            data: { value: "{{ d_key }}" }

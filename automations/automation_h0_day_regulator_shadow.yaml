@@ -1,0 +1,82 @@
+# Automation H0: Day regulator — shadow mode
+# ===========================================
+# New in v4.1. Notifications only — it does NOT touch the inverter.
+#
+# When sensor.day_mode_recommendation settles on a new value (battery /
+# hold / charge) for 5 minutes, sends what the day regulator WOULD do, with
+# the numbers behind it and the inverter's actual mode, so a few days of
+# messages can be checked against what really happened before the regulator
+# is allowed to act (planned as automation H, stage 3).
+#
+# "night" and "no_grid" are not reported. A return to the same mode after a
+# grid blip is filtered through input_text.day_mode_last_sent; the filter is
+# reset at 07:00.
+#
+# Mode mapping the regulator will use (see README entity mapping):
+#   battery → AUTONOMOUS  + SOLAR_ONLY      (house on battery/PV)
+#   hold    → GRID_CHARGE + SOLAR_ONLY_STRICT (house on grid, battery idle,
+#             PV still charges; on the reference inverter this is
+#             "PV-Utility-Battery" + "PV Only", which does not charge from
+#             the grid)
+#   charge  → GRID_CHARGE + SOLAR_AND_GRID  (house on grid + grid charging,
+#             current limited by automation G)
+#
+# Entity ID mapping (replace with your own):
+#   sensor.day_mode_recommendation, sensor.required_soc_hold/charge,
+#   sensor.battery_soc_effective, sensor.next_outage_start/end,
+#   input_boolean.pv_snow_covered, input_boolean.alert_mode,
+#   input_boolean.alert_follow_air_raid, binary_sensor.air_raid_alert,
+#   select.inverter_output_priority, select.inverter_charge_priority,
+#   input_text.day_mode_last_sent, notify.YOUR_TELEGRAM_BOT
+
+alias: "EMS: Day regulator — shadow (H0)"
+description: >
+  v4.1 — reports what the day regulator would do (battery / hold / charge)
+  when the recommendation changes; does not switch the inverter.
+mode: queued
+max: 3
+
+triggers:
+  - trigger: state
+    entity_id: sensor.day_mode_recommendation
+    to: ["battery", "hold", "charge"]
+    for: { minutes: 5 }
+  - trigger: time
+    at: "07:00:00"
+    id: reset
+
+actions:
+  - choose:
+      - conditions:
+          - condition: trigger
+            id: reset
+        sequence:
+          - action: input_text.set_value
+            target: { entity_id: input_text.day_mode_last_sent }
+            data: { value: night }
+    default:
+      - condition: template
+        value_template: "{{ trigger.to_state.state != states('input_text.day_mode_last_sent') }}"
+      - action: input_text.set_value
+        target: { entity_id: input_text.day_mode_last_sent }
+        data: { value: "{{ trigger.to_state.state }}" }
+      - action: notify.send_message
+        target: { entity_id: notify.YOUR_TELEGRAM_BOT }
+        data:
+          message: >-
+            🕵️ Day regulator (shadow): would switch to "{{ trigger.to_state.state }}"
+            {{ {'battery': 'house on battery',
+                'hold': 'house on grid, battery idle',
+                'charge': 'house on grid + grid charging'}[trigger.to_state.state] }}
+            SOC {{ states('sensor.battery_soc_effective') }} %, required: hold
+            {{ states('sensor.required_soc_hold') }} %, charge {{ states('sensor.required_soc_charge') }} %
+            {%- set st = states('sensor.next_outage_start') %}
+            {%- set en = states('sensor.next_outage_end') %}
+            Next outage: {{ (as_local(as_datetime(st)).strftime('%H:%M') ~ '–'
+                ~ (as_local(as_datetime(en)).strftime('%H:%M') if en not in ['unknown', 'unavailable'] else '?'))
+                if st not in ['unknown', 'unavailable'] else 'none scheduled' }}
+            Snow: {{ 'yes' if is_state('input_boolean.pv_snow_covered', 'on') else 'no' }},
+            alert: {{ 'yes' if (is_state('input_boolean.alert_mode', 'on')
+                or (is_state('input_boolean.alert_follow_air_raid', 'on')
+                    and is_state('binary_sensor.air_raid_alert', 'on'))) else 'no' }}
+            Inverter now: {{ states('select.inverter_output_priority') }} + {{ states('select.inverter_charge_priority') }}

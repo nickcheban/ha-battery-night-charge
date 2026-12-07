@@ -1,0 +1,55 @@
+# Blackout reserve — one rule instead of several reserves (new in v4.3)
+# ====================================================================
+# "Keep enough in the battery to live through a power cut that starts right
+# now": in daytime for D_day = 4 h, from 18:00 and at night until 07:00
+# (at most 10 h). Load = hourly profile × load margin, no PV, 10 % left at
+# the end, round-trip factor 0.92. Capped by input_number.blackout_reserve_cap.
+# The day regulator uses battery only above it and charges at once below it;
+# at night the target is at least this value.
+#
+# Why (sandbox 25.10–28.11, 34 evenings, sudden blackout until 07:00 with the
+# real load, battery down to 0 %; tools/unified_rule_sandbox.py):
+#
+#   variant                         extra day tariff  19:00 20:00 21:00 22:00
+#   no evening reserve              0 kWh/day          13    13    13    13
+#   evening reserve 50 % from 18:00 1.7               15    17    32    34
+#   blackout reserve, no cap        3.3               27    31    33    34
+#   blackout reserve, cap 55 %      2.0               15    24    31    34
+#
+# With the schedule visible only 60 min ahead, the evening-reserve variant
+# drops to 27/34 at 21:00, the blackout reserve stays at 33/34 — it does not
+# depend on the schedule. A blackout from 18:00 (13 h) is survived on ~14 of
+# 34 evenings by any variant (needs ~85 %+): shed load by hand. Keep the 30 %
+# base on days with scheduled outages — without it the sandbox had minutes
+# without power when a real outage ran longer than the schedule.
+#
+# input_number.blackout_reserve_cap — 20–90 %, default 55. 20 = rule off.
+
+blackout_reserve:
+  unit_of_measurement: "%"
+  state_class: measurement
+  state: >
+    {% set n = now() %}
+    {% set floor_pct = states('input_number.minimum_soc_floor') | float(20) %}
+    {% if is_state('input_select.protection_layer', 'Off') %}{{ floor_pct | round(0) | int }}{% else %}
+    {% set bat = states('input_number.battery_capacity_kwh') | float(13.3) %}
+    {% set eta = 0.92 %}
+    {% set lk = states('input_number.load_margin') | float(1.2) %}
+    {% set cap = states('input_number.blackout_reserve_cap') | float(55) %}
+    {% set prof = {0:707,1:666,2:550,3:451,4:440,5:540,6:620,7:729,8:802,9:851,10:845,11:782,12:720,13:701,14:753,15:748,16:800,17:752,18:725,19:861,20:972,21:882,22:766,23:715} %}
+    {% set morning = n.replace(hour=7, minute=0, second=0, microsecond=0) + timedelta(days=1 if n.hour >= 7 else 0) %}
+    {% set end = ([morning, n + timedelta(hours=10)] | min) if (n.hour >= 18 or n.hour < 7) else ([n + timedelta(hours=4), morning] | min) %}
+    {% set ns = namespace(e=0, x=n) %}
+    {% for i in range(22) %}
+      {% if ns.x < end %}
+        {% set nb = ns.x.replace(second=0, microsecond=0) + timedelta(minutes=30 - ns.x.minute % 30) %}
+        {% set se = [nb, end] | min %}
+        {% set ns.e = ns.e + prof[ns.x.hour] * lk / 1000 * ((se - ns.x).total_seconds() / 3600) %}
+        {% set ns.x = se %}
+      {% endif %}
+    {% endfor %}
+    {% set pct = (10 / 100 * bat + ns.e / eta) / bat * 100 %}
+    {{ ([[pct, floor_pct] | max, cap] | min) | round(0) | int }}
+    {% endif %}
+# Uncapped values with the winter profile: 07–17 h ≈ 39–43 %, 18:00 82 %,
+# 20:00 76 %, 22:00 64 %, 23:00 56 %, 00:00 49 %, 02:00 36 %, 06:00 16 %.

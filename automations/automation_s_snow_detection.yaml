@@ -1,0 +1,107 @@
+# Automation S: Snow on the panels — auto flag
+# =============================================
+# New in v4.1. See helpers/pv_snow_detection.yaml and
+# docs/winter-snow-outages.md.
+#
+# ON  — actual PV (30-min average) below 15 % of the Solcast "power now"
+#       forecast for a full hour, forecast ≥ 300 W (enforced by the ratio
+#       sensor), between 09:30 and 14:30, outdoor temperature below +3 °C.
+# OFF — above 40 % of the forecast for 30 minutes, or PV above 1500 W for
+#       5 minutes (snow slides off in sheets once the glass warms up, so
+#       recovery is fast and unambiguous).
+#
+# While the flag is on, sensor.target_soc_tonight and sensor.required_soc_calc
+# treat the PV forecast as zero. The flag is NOT cleared at night: if the
+# snow is still there next morning, the night charge must already assume
+# zero PV. A false positive (dense fog) only makes the system more
+# conservative for a few hours.
+#
+# Entity ID mapping (replace with your own):
+#   sensor.pv_actual_vs_forecast, sensor.pv_power_avg_30min,
+#   sensor.pv_forecast_power_now, sensor.inverter_pv_power,
+#   sensor.outdoor_temperature, input_boolean.pv_snow_covered,
+#   notify.YOUR_TELEGRAM_BOT
+
+alias: "EMS: Snow on panels — auto (S)"
+description: >
+  v4.1 — sets input_boolean.pv_snow_covered when PV stays below 15 % of the
+  forecast for an hour around midday in sub-+3 °C weather; clears it when
+  generation recovers. Calculations treat PV as zero while it is on.
+  v4.2 — also by PV per lux (< 0.1 W/lx for 30 min = snow, > 0.3 = clear).
+  v4.3 — primary signal is the panel string voltage; the actual-vs-forecast
+  rule is removed (false snow on cloudy days).
+mode: queued
+max: 3
+
+triggers:
+  # v4.3 — primary: panel string voltage (helpers/pv_snow_detection.yaml §6).
+  # Sandbox 25.10–28.11: 0 false days; the forecast ratio rule (removed) had 7.
+  - trigger: state
+    entity_id: binary_sensor.pv_strings_snow_covered
+    to: "on"
+    id: snow_on
+  - trigger: state
+    entity_id: binary_sensor.pv_strings_clear
+    to: "on"
+    id: snow_off
+  # Fallback: PV per lux (equally clean in the window 09:30–14:30).
+  - trigger: numeric_state
+    entity_id: sensor.pv_per_lux
+    below: 0.1
+    for: { minutes: 30 }
+    id: snow_on
+  - trigger: numeric_state
+    entity_id: sensor.pv_per_lux
+    above: 0.3
+    for: { minutes: 30 }
+    id: snow_off
+  - trigger: numeric_state
+    entity_id: sensor.inverter_pv_power
+    above: 1500
+    for: { minutes: 5 }
+    id: snow_off
+
+actions:
+  - choose:
+      - alias: "No generation with a good forecast → snow"
+        conditions:
+          - condition: trigger
+            id: snow_on
+          - condition: state
+            entity_id: input_boolean.pv_snow_covered
+            state: "off"
+          - condition: time
+            after: "09:30:00"
+            before: "14:30:00"
+          - condition: numeric_state
+            entity_id: sensor.outdoor_temperature
+            below: 3
+        sequence:
+          - action: input_boolean.turn_on
+            target: { entity_id: input_boolean.pv_snow_covered }
+          - action: notify.send_message
+            target: { entity_id: notify.YOUR_TELEGRAM_BOT }
+            data:
+              message: >
+                ❄️ Panels look snow-covered: PV {{ states('sensor.pv_power_avg_30min') }} W
+                vs forecast {{ states('sensor.pv_forecast_power_now') }} W
+                ({{ states('sensor.pv_actual_vs_forecast') }} %) for an hour.
+                Calculations now assume PV = 0.
+
+      - alias: "Generation is back → no snow"
+        conditions:
+          - condition: trigger
+            id: snow_off
+          - condition: state
+            entity_id: input_boolean.pv_snow_covered
+            state: "on"
+        sequence:
+          - action: input_boolean.turn_off
+            target: { entity_id: input_boolean.pv_snow_covered }
+          - action: notify.send_message
+            target: { entity_id: notify.YOUR_TELEGRAM_BOT }
+            data:
+              message: >
+                ☀️ Panels are clear: PV {{ states('sensor.inverter_pv_power') }} W,
+                forecast {{ states('sensor.pv_forecast_power_now') }} W.
+                Calculations use the forecast again.

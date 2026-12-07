@@ -25,6 +25,7 @@
 #   3. Same as 2, for the cron15 trigger (explicit trigger condition).
 #   4. Night + SOC ≥ live target + 2 % while grid-charging → autonomous.
 #   5. Daytime (06:58–23:01) while grid-charging → autonomous.
+#      v4.2: branches 1 and 5 stand aside in daytime while automation H is on.
 #   6. Battery < 49 V at any time → grid-charge (protect the battery).
 #
 # Known issue (branch 5 vs 6): in daytime with the battery below 49 V, cron15
@@ -75,6 +76,15 @@ actions:
           - condition: state
             entity_id: select.inverter_output_priority
             state: GRID_CHARGE
+          - alias: "v4.2 — in daytime automation H owns the mode"
+            condition: or
+            conditions:
+              - condition: state
+                entity_id: automation.ems_day_regulator_h
+                state: "off"
+              - condition: time
+                after: "22:58:00"
+                before: "07:00:00"
         sequence:
           - action: select.select_option
             continue_on_error: true
@@ -205,6 +215,12 @@ actions:
           - condition: state
             entity_id: select.inverter_output_priority
             state: GRID_CHARGE
+          - alias: "v4.2 — not while day regulator H is on"
+            # Without this, the cron15 trigger reaches this branch every 15 min
+            # and undoes H's "hold" (house on grid, battery kept).
+            condition: state
+            entity_id: automation.ems_day_regulator_h
+            state: "off"
         sequence:
           - action: select.select_option
             target:

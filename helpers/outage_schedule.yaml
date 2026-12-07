@@ -1,0 +1,140 @@
+# Scheduled outage timetable (hourly outage schedule) — helpers (new in v4.1)
+# ===========================================================================
+# Reads the distribution operator's public "hourly outage schedule" page and
+# turns one group's row into a 48-character string, one character per
+# half-hour slot:
+#
+#   1 = power on (guaranteed), 0 = power off, m = "may be on" (grey cell)
+#
+# "May be on" is treated as OFF everywhere — planning on a maybe is how the
+# battery ends up empty.
+#
+# The example page (a Ukrainian regional DSO) is plain server-rendered HTML:
+#   - one table per day; the next day's table appears next to today's at
+#     around 22:00–23:00, so for an hour or two there are two tables;
+#   - each group row is <div data-id="N"> with 48 cells: <u>з</u> on,
+#     <o>в</o> off, <s>мз</s> maybe; all 48 cells are in the HTML even
+#     though the page hides past hours with JavaScript;
+#   - "valid as of HH:MM" is in #gsv_a b;
+#   - no archive, no API, no ETag: history exists only if you record it.
+# The operator may update the schedule every 30 minutes (on bad days it
+# changed every 15–20 minutes). Adapt the selectors to your operator's page.
+#
+# ── 1. Scrape integration (UI) ─────────────────────────────────────────────
+# Settings → Devices & Services → Add Integration → Scrape
+#   Resource: https://YOUR_DSO/shutdowns/      method GET, timeout 20 s,
+#   header User-Agent: any browser-like string
+# Then add five sensors to that entry:
+#
+#   name                               select                              index
+#   sensor.outage_schedule_table_1     #gsv > div > div[data-id="GROUP"]   0
+#   sensor.outage_schedule_table_2     #gsv > div > div[data-id="GROUP"]   1
+#   sensor.outage_schedule_date_1      #gsv > ul > p                       0
+#   sensor.outage_schedule_date_2      #gsv > ul > p                       1
+#   sensor.outage_schedule_updated_at  #gsv_a b                            0
+#
+# Value template for the two table sensors (Cyrillic cell letters → 1/0/m;
+# "мз" must be replaced before "з"):
+#
+#   {% set s = value | lower | replace(' ', '') | replace('\n', '')
+#        | replace('\r', '') | replace('\t', '') %}
+#   {% set s = s | replace('мз', 'm') | replace('з', '1') | replace('в', '0') %}
+#   {{ s if s | length == 48 else none }}
+#
+# Value template for the two date sensors (dd.mm.yyyy → yyyy-mm-dd):
+#
+#   {% set m = value | regex_findall('(\\d{2})\\.(\\d{2})\\.(\\d{4})') %}
+#   {{ (m[0][2] ~ '-' ~ m[0][1] ~ '-' ~ m[0][0]) if m | count > 0 else none }}
+#
+# The second table is unavailable most of the day — that is expected.
+#
+# v4.2 correction (found live on 28.11): on this operator's page tomorrow's
+# schedule is NOT a second table on the same page. The page shows tabs
+# "today | tomorrow", and tomorrow is a separate URL: /shutdowns/?next
+# (same markup). Add a second Scrape entry for that URL with two sensors:
+#
+#   sensor.outage_schedule_table_next  #gsv > div > div[data-id="GROUP"]  0
+#   sensor.outage_schedule_date_next   #gsv > ul > p                      0
+#
+# (same value templates), and let automation P refresh both entries. The
+# today/tomorrow templates below pick a table by date from all three.
+# Automation P (automations/automation_p_outage_schedule.yaml) refreshes the
+# entry every 5 minutes.
+#
+# ── 2. Template sensors ────────────────────────────────────────────────────
+# Which table is today and which is tomorrow is decided by date, not by
+# position, so the evening "two tables" period and a scrape that fails at
+# midnight both resolve correctly.
+
+outage_schedule_today:
+  state: >
+    {% set t = now().date() | string %}
+    {% if states('sensor.outage_schedule_date_1') == t %}
+      {{ states('sensor.outage_schedule_table_1') }}
+    {% elif states('sensor.outage_schedule_date_2') == t %}
+      {{ states('sensor.outage_schedule_table_2') }}
+    {% elif states('sensor.outage_schedule_date_next') == t and states('sensor.outage_schedule_table_next') | length == 48 %}
+      {{ states('sensor.outage_schedule_table_next') }}
+    {% else %}
+      {{ none }}
+    {% endif %}
+
+outage_schedule_tomorrow:
+  state: >
+    {% set t = (now() + timedelta(days=1)).date() | string %}
+    {% if states('sensor.outage_schedule_date_next') == t and states('sensor.outage_schedule_table_next') | length == 48 %}
+      {{ states('sensor.outage_schedule_table_next') }}
+    {% elif states('sensor.outage_schedule_date_1') == t %}
+      {{ states('sensor.outage_schedule_table_1') }}
+    {% elif states('sensor.outage_schedule_date_2') == t %}
+      {{ states('sensor.outage_schedule_table_2') }}
+    {% else %}
+      {{ none }}
+    {% endif %}
+
+# Start of the nearest "0"/"m" slot from the current slot on (today +
+# tomorrow if known). If an outage is in progress — start of the current
+# slot. Device class: timestamp.
+next_outage_start:
+  device_class: timestamp
+  state: >
+    {% set td = states('sensor.outage_schedule_today') %}
+    {% set tm = states('sensor.outage_schedule_tomorrow') %}
+    {% if td | length != 48 %}{{ none }}{% else %}
+      {% set full = td ~ (tm if tm | length == 48 else '') %}
+      {% set midnight = today_at('00:00') %}
+      {% set cur = now().hour * 2 + (1 if now().minute >= 30 else 0) %}
+      {% set ns = namespace(st=-1) %}
+      {% for i in range(cur, full | length) %}
+        {% if ns.st < 0 and full[i] != '1' %}{% set ns.st = i %}{% endif %}
+      {% endfor %}
+      {{ (midnight + timedelta(minutes=30 * ns.st)).isoformat() if ns.st >= 0 else none }}
+    {% endif %}
+
+# End of that outage (first "1" after it). Empty if the end is beyond the
+# known schedule. Device class: timestamp.
+next_outage_end:
+  device_class: timestamp
+  state: >
+    {% set td = states('sensor.outage_schedule_today') %}
+    {% set tm = states('sensor.outage_schedule_tomorrow') %}
+    {% if td | length != 48 %}{{ none }}{% else %}
+      {% set full = td ~ (tm if tm | length == 48 else '') %}
+      {% set midnight = today_at('00:00') %}
+      {% set cur = now().hour * 2 + (1 if now().minute >= 30 else 0) %}
+      {% set ns = namespace(st=-1, en=-1) %}
+      {% for i in range(cur, full | length) %}
+        {% if ns.st < 0 and full[i] != '1' %}{% set ns.st = i %}
+        {% elif ns.st >= 0 and ns.en < 0 and full[i] == '1' %}{% set ns.en = i %}{% endif %}
+      {% endfor %}
+      {{ (midnight + timedelta(minutes=30 * ns.en)).isoformat() if ns.en >= 0 else none }}
+    {% endif %}
+
+# ── 3. Text helpers for de-duplicating notifications ───────────────────────
+#   input_text.outage_schedule_last_sent_today     (max 100)
+#   input_text.outage_schedule_last_sent_tomorrow  (max 100)
+# Stored as "yyyy-mm-dd:<48 chars>".
+#
+# History: the recorder / InfluxDB keep every state of
+# sensor.outage_schedule_today/tomorrow, so each published version of the
+# schedule is kept with its timestamp — the operator's site keeps none.
