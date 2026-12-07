@@ -61,6 +61,12 @@
 #   See helpers/protection_layer_night.yaml.
 #   See docs/winter-snow-outages.md.
 #
+# ── v4.4 — blackout along the horizon ──────────────────────────────────────
+#   Between 23:00 and 07:00 the target is also at least the "hold" value of
+#   sensor.required_soc_calc (backward pass until 07:00 with the blackout
+#   reserve at every grid window); the night result is capped at 100 %.
+#   See helpers/blackout_reserve.yaml and docs/blackout-survival.md.
+#
 # Entity ID mapping (replace with your own):
 #   input_number.battery_capacity_kwh  → usable battery capacity, kWh
 #   input_number.minimum_soc_floor     → minimum SOC % to keep at all times
@@ -112,10 +118,14 @@ state: >
   {% set total = [floor_pct / 100 * bat + need_kwh + reserve_kwh, bat * 0.95] | min %}
   {% set pct = total / bat * 100 %}
   {# v4.2 — night part: cover tomorrow's scheduled outages #}
+  {# v4.4 — also the blackout reserve and the "hold" value of required_soc_calc #}
   {% if n.hour >= 23 or n.hour < 7 %}
     {% set nr = states('sensor.night_outage_need') %}
-    {% set pct = [pct, ((nr.split('|')[1] | float(0)) if '|' in nr else 0), states('sensor.blackout_reserve') | float(0)] | max %}
+    {% set rq = states('sensor.required_soc_calc') %}
+    {% set pct = [pct, ((nr.split('|')[1] | float(0)) if '|' in nr else 0),
+                  states('sensor.blackout_reserve') | float(0),
+                  ((rq.split('|')[0] | float(0)) if '|' in rq else 0)] | max %}
   {% endif %}
-  {{ pct | round(0) | int }}
+  {{ [pct, 100] | min | round(0) | int }}
 
 unit_of_measurement: "%"

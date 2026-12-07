@@ -5,6 +5,12 @@ a home battery from the grid — and automatically manages the inverter's own
 charge-mode selects throughout the night based on an hourly solar generation
 forecast.
 
+> **v4.4 — survive a sudden blackout.** The blackout reserve (8 h in daytime, until
+> 07:00 in the evening, 20 % left, no cap) is now a floor at every future grid
+> window, so the battery charges ahead of long scheduled outages; the inverter's
+> off-grid cut-off is set to 20 % so the BMS never trips. Details:
+> [`docs/blackout-survival.md`](docs/blackout-survival.md).
+
 > **v4.3 — one reserve rule, snow by string voltage.** The battery keeps
 > max(what the scheduled outages need, what a sudden blackout starting now
 > needs: 4 h in daytime, until 07:00 in the evening), capped at 55 %. Snow is
@@ -381,7 +387,7 @@ Before importing automations, create these in
 | `input_select.protection_layer` | Dropdown | Auto / Always / Off — reserve and night part (v4.2) |
 | `sensor.required_soc_morning`, `binary_sensor.night_part_active` | Template | SOC needed at 07:00 for tomorrow's outages; night part on/off (v4.2) |
 | `sensor.outdoor_lux_avg_30min`, `sensor.pv_per_lux` | Statistics, template | Snow by illuminance (v4.2) |
-| `input_number.blackout_reserve_cap`, `sensor.blackout_reserve` | Number, template | Blackout reserve cap (default 55 %) and the reserve itself (v4.3) |
+| `input_number.blackout_reserve_cap`, `sensor.blackout_reserve` | Number, template | Blackout reserve cap (default 100 % since v4.4, was 55 %) and the reserve itself (v4.3) |
 | `binary_sensor.pv_strings_snow_covered`, `binary_sensor.pv_strings_clear` | Template | Snow by string voltage (v4.3) |
 
 v4.1 also needs a Scrape integration entry and a Statistics helper — see
@@ -430,6 +436,10 @@ values before deploying, in both sensor templates.
 
 ## Changelog
 
+- **v4.4 (2026-12)** — blackout reserve along the horizon (8 h day / until
+  07:00, 20 % left, no cap), required SOC computed around the clock until the
+  next 07:00, night target ≥ it; inverter off-grid cut-off SOC 20 %. Sandbox:
+  99.8 % of sudden blackouts survived with a reduced load (was 73 %).
 - **v4.3 (2026-11)** — unified rule: blackout reserve (4 h day / until 07:00
   evening, cap 55 %) replaces the 50 % evening reserve; snow by string voltage
   (forecast-ratio rule removed); tomorrow's schedule from the operator's

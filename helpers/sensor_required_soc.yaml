@@ -186,3 +186,6 @@ day_mode_recommendation:
 #       {% set b_kwh = states('sensor.blackout_reserve') | float(0) / 100 * bat %}
 #       {% set ns.h = [ns.h, b_kwh] | max %}
 #       {% set ns.c = [ns.c, b_kwh] | max %}
+#   * v4.4: superseded — the calculation now lives in helpers/blackout_reserve.yaml
+#     (section 2): backward pass until the next 07:00, blackout reserve as a floor
+#     at every grid window, around the clock.
